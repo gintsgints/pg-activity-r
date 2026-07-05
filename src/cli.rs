@@ -97,3 +97,56 @@ pub fn build_config(cli: &Cli) -> Result<(Config, String)> {
     );
     Ok((config, label))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from([&["pg-activity-r"], args].concat()).unwrap()
+    }
+
+    #[test]
+    fn dsn_uri_is_parsed() {
+        let cli = parse(&["postgres://alice@db.example.com:5433/appdb"]);
+        let (config, label) = build_config(&cli).unwrap();
+        assert_eq!(label, "alice@db.example.com:5433/appdb");
+        assert_eq!(config.get_user(), Some("alice"));
+        assert_eq!(config.get_dbname(), Some("appdb"));
+        assert_eq!(config.get_application_name(), Some("pg-activity-r"));
+    }
+
+    #[test]
+    fn keyword_value_dsn_is_parsed() {
+        let cli = parse(&["host=example.org port=5444 user=bob dbname=mydb"]);
+        let (_, label) = build_config(&cli).unwrap();
+        assert_eq!(label, "bob@example.org:5444/mydb");
+    }
+
+    #[test]
+    fn psql_style_flags() {
+        let cli = parse(&["-h", "example.org", "-p", "5444", "-U", "bob", "-d", "mydb"]);
+        let (_, label) = build_config(&cli).unwrap();
+        assert_eq!(label, "bob@example.org:5444/mydb");
+    }
+
+    #[test]
+    fn dbname_defaults_to_user() {
+        let cli = parse(&["-h", "somehost", "-U", "carol"]);
+        let (config, _) = build_config(&cli).unwrap();
+        assert_eq!(config.get_dbname(), Some("carol"));
+    }
+
+    #[test]
+    fn invalid_dsn_is_an_error() {
+        let cli = parse(&["postgres://user@host:not_a_port/db"]);
+        assert!(build_config(&cli).is_err());
+    }
+
+    #[test]
+    fn refresh_defaults_to_two_seconds() {
+        assert_eq!(parse(&[]).refresh, 2.0);
+        assert_eq!(parse(&["--refresh", "0.5"]).refresh, 0.5);
+    }
+}

@@ -372,3 +372,252 @@ fn fetch_header(client: &mut Client, st: &mut WorkerState) -> Result<HeaderStats
 
     Ok(header)
 }
+
+/// Integration tests against a real PostgreSQL server. A throwaway cluster is
+/// created with initdb/pg_ctl (must be on PATH) in a temp directory and torn
+/// down afterwards; the test is skipped when the binaries are missing.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::SystemTime;
+
+    struct TestCluster {
+        dir: PathBuf,
+        data: PathBuf,
+        port: u16,
+    }
+
+    impl TestCluster {
+        fn start() -> Option<TestCluster> {
+            if Command::new("initdb").arg("--version").output().is_err() {
+                eprintln!("SKIPPED: initdb not found on PATH");
+                return None;
+            }
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("pgar-test-{}-{nanos}", std::process::id()));
+            let data = dir.join("data");
+            std::fs::create_dir_all(&data).unwrap();
+
+            let out = Command::new("initdb")
+                .args(["-D", data.to_str().unwrap(), "-U", "postgres", "--auth=trust", "-E", "UTF8"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "initdb failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            // Bind to port 0 to find a free port, then hand it to postgres.
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            let out = Command::new("pg_ctl")
+                .args([
+                    "-D",
+                    data.to_str().unwrap(),
+                    "-o",
+                    &format!("-p {port} -c unix_socket_directories='' -c listen_addresses=127.0.0.1"),
+                    "-l",
+                    dir.join("pg.log").to_str().unwrap(),
+                    "-w",
+                    "start",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "pg_ctl start failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            Some(TestCluster { dir, data, port })
+        }
+
+        fn config(&self) -> Config {
+            let mut c = Config::new();
+            c.host("127.0.0.1")
+                .port(self.port)
+                .user("postgres")
+                .dbname("postgres")
+                .connect_timeout(Duration::from_secs(5));
+            c
+        }
+
+        fn connect(&self) -> Client {
+            for _ in 0..50 {
+                if let Ok(c) = self.config().connect(NoTls) {
+                    return c;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            panic!("could not connect to test cluster on port {}", self.port);
+        }
+    }
+
+    impl Drop for TestCluster {
+        fn drop(&mut self) {
+            let _ = Command::new("pg_ctl")
+                .args(["-D", self.data.to_str().unwrap(), "stop", "-m", "immediate"])
+                .output();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn worker_state() -> WorkerState {
+        WorkerState {
+            interval: Duration::from_secs(1),
+            view: ViewMode::Running,
+            show_idle: false,
+            paused: false,
+            prev: None,
+            sysmon: SysMon::new(),
+            local: false,
+        }
+    }
+
+    fn wait_for<T>(mut probe: impl FnMut() -> Option<T>, what: &str) -> T {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(v) = probe() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    fn live_postgres_end_to_end() {
+        let Some(cluster) = TestCluster::start() else {
+            return;
+        };
+        let mut client = Some(cluster.connect());
+        let c = client.as_mut().unwrap();
+
+        // --- header stats: first call has no rates, second one does
+        let mut st = worker_state();
+        let h1 = fetch_header(c, &mut st).unwrap();
+        assert!(!h1.version.is_empty());
+        assert!(h1.max_conn > 0);
+        assert!(h1.total_conn >= 1);
+        assert!(h1.total_size.unwrap_or(0) > 0);
+        assert!(h1.tps.is_none());
+        let h2 = fetch_header(c, &mut st).unwrap();
+        assert!(h2.tps.is_some());
+
+        // --- running view sees another session's active query
+        let sleeper_cfg = cluster.config();
+        let sleeper = thread::spawn(move || {
+            let mut s = sleeper_cfg.connect(NoTls).unwrap();
+            let _ = s.batch_execute("SELECT pg_sleep(60) /* sleeper */");
+        });
+        let sleeper_act = wait_for(
+            || {
+                fetch_activities(client.as_mut().unwrap(), ViewMode::Running, false)
+                    .unwrap()
+                    .into_iter()
+                    .find(|a| a.query.contains("sleeper"))
+            },
+            "sleeper query in running view",
+        );
+        assert_eq!(sleeper_act.state, "active");
+        assert_eq!(sleeper_act.user, "postgres");
+        assert!(sleeper_act.duration.is_some());
+
+        // --- idle backends only appear with show_idle
+        // (the sleeper session is active; our own backend is excluded)
+        let c = client.as_mut().unwrap();
+        c.batch_execute("CREATE TABLE t(id int); INSERT INTO t VALUES (1)")
+            .unwrap();
+
+        // --- lock waits: locker holds an exclusive lock, updater blocks on it
+        let mut locker = cluster.connect();
+        locker
+            .batch_execute("BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let locker_pid: i32 = locker.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+
+        let (pid_tx, pid_rx) = mpsc::channel();
+        let updater_cfg = cluster.config();
+        let updater = thread::spawn(move || {
+            let mut u = updater_cfg.connect(NoTls).unwrap();
+            let pid: i32 = u.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+            pid_tx.send(pid).unwrap();
+            u.execute("UPDATE t SET id = 2", &[]) // blocks until cancelled
+        });
+        let updater_pid = pid_rx.recv().unwrap();
+
+        let blocked = wait_for(
+            || {
+                fetch_activities(client.as_mut().unwrap(), ViewMode::Waiting, false)
+                    .unwrap()
+                    .into_iter()
+                    .find(|a| a.pid == updater_pid)
+            },
+            "updater in waiting view",
+        );
+        assert!(blocked.blocked_by.contains(&locker_pid));
+
+        let blockers = fetch_activities(client.as_mut().unwrap(), ViewMode::Blocking, false).unwrap();
+        assert!(blockers.iter().any(|a| a.pid == locker_pid));
+
+        // --- cancelling the blocked updater unblocks the thread with an error
+        let (msg_tx, msg_rx) = mpsc::channel();
+        signal_backend(&mut client, &msg_tx, updater_pid, false);
+        match msg_rx.recv().unwrap() {
+            WorkerMsg::Info(m) => assert!(m.contains("cancel signal sent"), "got: {m}"),
+            _ => panic!("expected Info message"),
+        }
+        assert!(updater.join().unwrap().is_err());
+        locker.batch_execute("ROLLBACK").unwrap();
+
+        // --- terminating the sleeper backend ends its session
+        signal_backend(&mut client, &msg_tx, sleeper_act.pid, true);
+        match msg_rx.recv().unwrap() {
+            WorkerMsg::Info(m) => assert!(m.contains("terminate signal sent"), "got: {m}"),
+            _ => panic!("expected Info message"),
+        }
+        sleeper.join().unwrap();
+
+        // --- signalling a nonexistent backend reports failure, not a crash
+        signal_backend(&mut client, &msg_tx, 999_999, false);
+        match msg_rx.recv().unwrap() {
+            WorkerMsg::Info(m) => assert!(m.contains("could not"), "got: {m}"),
+            WorkerMsg::Error(_) => {} // also acceptable: server may raise instead
+            _ => panic!("expected Info or Error message"),
+        }
+
+        // --- the worker loop delivers snapshots and honors Quit
+        let wclient = cluster.connect();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (wmsg_tx, wmsg_rx) = mpsc::channel();
+        let wcfg = cluster.config();
+        let handle = thread::spawn(move || {
+            worker(wclient, wcfg, Duration::from_millis(300), false, cmd_rx, wmsg_tx)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let snap = loop {
+            match wmsg_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(WorkerMsg::Snapshot(s)) => break s,
+                Ok(_) => {}
+                Err(_) => assert!(Instant::now() < deadline, "no snapshot from worker"),
+            }
+        };
+        assert_eq!(snap.view, ViewMode::Running);
+        assert!(!snap.header.version.is_empty());
+        cmd_tx.send(WorkerCmd::Quit).unwrap();
+        handle.join().unwrap();
+    }
+}

@@ -9,6 +9,12 @@ pub struct SysMon {
     sys: System,
 }
 
+impl Default for SysMon {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SysMon {
     pub fn new() -> Self {
         let mut sys = System::new();

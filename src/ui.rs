@@ -463,3 +463,170 @@ fn fmt_query_time(d: Option<f64>) -> String {
         format!("{h}:{m:02}:{s:02}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::db::WorkerMsg;
+    use crate::models::{HeaderStats, Snapshot, SysStats};
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::Terminal;
+    use std::time::Duration;
+
+    #[test]
+    fn bytes_formatting() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(999), "999 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.0 MB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024 * 1024), "5.0 GB");
+    }
+
+    #[test]
+    fn query_time_formatting() {
+        assert_eq!(fmt_query_time(None), "-");
+        assert_eq!(fmt_query_time(Some(0.0)), "0:00.00");
+        assert_eq!(fmt_query_time(Some(3.5)), "0:03.50");
+        assert_eq!(fmt_query_time(Some(65.0)), "1:05.00");
+        assert_eq!(fmt_query_time(Some(3661.0)), "1:01:01");
+        // negative clock skew must not panic or render garbage
+        assert_eq!(fmt_query_time(Some(-2.0)), "0:00.00");
+    }
+
+    #[test]
+    fn uptime_formatting() {
+        assert_eq!(fmt_uptime(None), "n/a");
+        assert_eq!(fmt_uptime(Some(3661.0)), "01:01:01");
+        assert_eq!(fmt_uptime(Some(90061.0)), "1d 01:01");
+    }
+
+    #[test]
+    fn whitespace_collapse() {
+        assert_eq!(collapse_ws("SELECT\n   1,\t2"), "SELECT 1, 2");
+    }
+
+    fn buffer_text(buf: &Buffer) -> String {
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf.cell((x, y)).unwrap().symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    fn test_snapshot(view: ViewMode, activities: Vec<Activity>) -> WorkerMsg {
+        WorkerMsg::Snapshot(Box::new(Snapshot {
+            view,
+            header: HeaderStats {
+                version: "16.1".into(),
+                uptime_secs: Some(3600.0),
+                total_size: Some(25 * 1024 * 1024),
+                tps: Some(5.9),
+                active: 2,
+                total_conn: 3,
+                max_conn: 100,
+                sys: Some(SysStats {
+                    mem_total: 16 * 1024 * 1024 * 1024,
+                    mem_used: 8 * 1024 * 1024 * 1024,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            activities,
+        }))
+    }
+
+    fn render(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        buffer_text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn renders_running_view() {
+        let mut app = App::new(Duration::from_secs(2), false, "alice@db:5432/app".into());
+        app.on_msg(test_snapshot(
+            ViewMode::Running,
+            vec![Activity {
+                pid: 4242,
+                database: "app".into(),
+                user: "alice".into(),
+                client: "10.0.0.1".into(),
+                duration: Some(3.5),
+                state: "active".into(),
+                query: "SELECT *\n  FROM orders".into(),
+                ..Default::default()
+            }],
+        ));
+        let text = render(&mut app);
+        assert!(text.contains("PostgreSQL 16.1"));
+        assert!(text.contains("alice@db:5432/app"));
+        assert!(text.contains("TPS: 5.9"));
+        assert!(text.contains("Conns: 3/100"));
+        assert!(text.contains("4242"));
+        // multi-line query is collapsed to one line in the table
+        assert!(text.contains("SELECT * FROM orders"));
+        assert!(text.contains("0:03.50"));
+        assert!(text.contains("q Quit"));
+        assert!(!text.contains("BLOCKED BY"));
+    }
+
+    #[test]
+    fn waiting_view_has_blocked_by_column() {
+        let mut app = App::new(Duration::from_secs(2), false, "t".into());
+        app.on_msg(test_snapshot(
+            ViewMode::Waiting,
+            vec![Activity {
+                pid: 2,
+                blocked_by: vec![1, 3],
+                state: "active".into(),
+                query: "UPDATE t SET id = 2".into(),
+                ..Default::default()
+            }],
+        ));
+        let text = render(&mut app);
+        assert!(text.contains("BLOCKED BY"));
+        assert!(text.contains("1,3"));
+    }
+
+    #[test]
+    fn empty_view_shows_placeholder() {
+        let mut app = App::new(Duration::from_secs(2), false, "t".into());
+        app.on_msg(test_snapshot(ViewMode::Running, vec![]));
+        let text = render(&mut app);
+        assert!(text.contains("no running queries"));
+    }
+
+    #[test]
+    fn remote_server_hides_system_stats() {
+        let mut app = App::new(Duration::from_secs(2), false, "t".into());
+        let WorkerMsg::Snapshot(mut snap) = test_snapshot(ViewMode::Running, vec![]) else {
+            unreachable!()
+        };
+        snap.header.sys = None;
+        app.on_msg(WorkerMsg::Snapshot(snap));
+        let text = render(&mut app);
+        assert!(text.contains("system stats: n/a"));
+    }
+
+    #[test]
+    fn footer_shows_worker_errors() {
+        let mut app = App::new(Duration::from_secs(2), false, "t".into());
+        app.on_msg(test_snapshot(ViewMode::Running, vec![]));
+        app.on_msg(WorkerMsg::Error("connection lost".into()));
+        let text = render(&mut app);
+        assert!(text.contains("connection lost"));
+    }
+
+    #[test]
+    fn draw_without_snapshot_does_not_panic() {
+        let mut app = App::new(Duration::from_secs(2), false, "t".into());
+        let text = render(&mut app);
+        assert!(text.contains("waiting for first snapshot"));
+    }
+}

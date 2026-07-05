@@ -1,10 +1,3 @@
-mod app;
-mod cli;
-mod db;
-mod models;
-mod sysmon;
-mod ui;
-
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -15,8 +8,9 @@ use postgres::NoTls;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::DefaultTerminal;
 
-use crate::app::App;
-use crate::db::{WorkerCmd, WorkerMsg};
+use pg_activity_r::app::App;
+use pg_activity_r::db::{self, WorkerCmd, WorkerMsg};
+use pg_activity_r::{cli, ui};
 
 fn main() -> Result<()> {
     let cli = cli::Cli::parse();

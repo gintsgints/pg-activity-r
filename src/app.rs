@@ -250,3 +250,196 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::HeaderStats;
+    use std::sync::mpsc::{self, Receiver};
+
+    fn act(pid: i32, duration: Option<f64>) -> Activity {
+        Activity {
+            pid,
+            duration,
+            query: format!("query {pid}"),
+            ..Default::default()
+        }
+    }
+
+    fn snapshot(activities: Vec<Activity>) -> WorkerMsg {
+        WorkerMsg::Snapshot(Box::new(Snapshot {
+            view: ViewMode::Running,
+            header: HeaderStats::default(),
+            activities,
+        }))
+    }
+
+    fn mk_app() -> (App, mpsc::Sender<WorkerCmd>, Receiver<WorkerCmd>) {
+        let (tx, rx) = mpsc::channel();
+        let app = App::new(Duration::from_secs(2), false, "test".into());
+        (app, tx, rx)
+    }
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::from(KeyCode::Char(c))
+    }
+
+    #[test]
+    fn sorts_by_duration_desc_by_default() {
+        let (mut app, _tx, _rx) = mk_app();
+        app.on_msg(snapshot(vec![
+            act(1, Some(0.5)),
+            act(2, Some(9.0)),
+            act(3, None),
+            act(4, Some(3.0)),
+        ]));
+        let pids: Vec<i32> = app.rows.iter().map(|a| a.pid).collect();
+        assert_eq!(pids, vec![2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn sort_key_switches_to_pid_ascending() {
+        let (mut app, tx, _rx) = mk_app();
+        app.on_msg(snapshot(vec![act(30, Some(1.0)), act(10, Some(2.0)), act(20, None)]));
+        app.on_key(key('p'), &tx);
+        let pids: Vec<i32> = app.rows.iter().map(|a| a.pid).collect();
+        assert_eq!(pids, vec![10, 20, 30]);
+        assert_eq!(app.sort, SortKey::Pid);
+    }
+
+    #[test]
+    fn first_row_auto_selected_and_selection_follows_pid() {
+        let (mut app, tx, _rx) = mk_app();
+        app.on_msg(snapshot(vec![act(1, Some(3.0)), act(2, Some(2.0)), act(3, Some(1.0))]));
+        assert_eq!(app.selected().map(|a| a.pid), Some(1));
+
+        app.on_key(KeyEvent::from(KeyCode::Down), &tx);
+        assert_eq!(app.selected().map(|a| a.pid), Some(2));
+
+        // pid 2 jumps to the top in the next snapshot; selection must follow it
+        app.on_msg(snapshot(vec![act(1, Some(3.0)), act(2, Some(99.0)), act(3, Some(1.0))]));
+        assert_eq!(app.selected().map(|a| a.pid), Some(2));
+        assert_eq!(app.table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn selection_cleared_when_no_rows() {
+        let (mut app, _tx, _rx) = mk_app();
+        app.on_msg(snapshot(vec![act(1, Some(1.0))]));
+        app.on_msg(snapshot(vec![]));
+        assert!(app.selected().is_none());
+    }
+
+    #[test]
+    fn space_toggles_pause_and_notifies_worker() {
+        let (mut app, tx, rx) = mk_app();
+        app.on_key(key(' '), &tx);
+        assert!(app.paused);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::SetPaused(true))));
+        app.on_key(key(' '), &tx);
+        assert!(!app.paused);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::SetPaused(false))));
+    }
+
+    #[test]
+    fn view_switch_sends_command_once() {
+        let (mut app, tx, rx) = mk_app();
+        app.on_key(key('2'), &tx);
+        assert_eq!(app.view, ViewMode::Waiting);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::SetView(ViewMode::Waiting))));
+        // pressing the same view key again is a no-op
+        app.on_key(key('2'), &tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn interval_is_clamped() {
+        let (mut app, tx, _rx) = mk_app();
+        for _ in 0..200 {
+            app.on_key(key('-'), &tx);
+        }
+        assert_eq!(app.interval, Duration::from_millis(500));
+        for _ in 0..200 {
+            app.on_key(key('+'), &tx);
+        }
+        assert_eq!(app.interval, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn cancel_flow_requires_confirmation() {
+        let (mut app, tx, rx) = mk_app();
+        app.on_msg(snapshot(vec![act(42, Some(1.0))]));
+
+        app.on_key(key('x'), &tx);
+        assert!(matches!(
+            app.overlay,
+            Overlay::Confirm { pid: 42, terminate: false }
+        ));
+        // saying no sends nothing
+        app.on_key(key('n'), &tx);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(rx.try_recv().is_err());
+
+        // saying yes sends the cancel command
+        app.on_key(key('x'), &tx);
+        app.on_key(key('y'), &tx);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Cancel(42))));
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn terminate_uses_uppercase_x() {
+        let (mut app, tx, rx) = mk_app();
+        app.on_msg(snapshot(vec![act(7, Some(1.0))]));
+        app.on_key(key('X'), &tx);
+        assert!(matches!(
+            app.overlay,
+            Overlay::Confirm { pid: 7, terminate: true }
+        ));
+        app.on_key(key('y'), &tx);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::Terminate(7))));
+    }
+
+    #[test]
+    fn actions_do_nothing_without_selection() {
+        let (mut app, tx, _rx) = mk_app();
+        app.on_key(key('x'), &tx);
+        assert!(matches!(app.overlay, Overlay::None));
+        app.on_key(KeyCode::Enter.into(), &tx);
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn help_overlay_opens_and_closes() {
+        let (mut app, tx, _rx) = mk_app();
+        app.on_key(key('h'), &tx);
+        assert!(matches!(app.overlay, Overlay::Help));
+        // 'q' closes the overlay instead of quitting
+        app.on_key(key('q'), &tx);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn quit_keys() {
+        let (mut app, tx, _rx) = mk_app();
+        app.on_key(key('q'), &tx);
+        assert!(app.should_quit);
+
+        let (mut app, tx, _rx) = mk_app();
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn error_messages_are_flagged() {
+        let (mut app, _tx, _rx) = mk_app();
+        app.on_msg(WorkerMsg::Error("boom".into()));
+        assert_eq!(app.current_message(), Some(("boom", true)));
+        app.on_msg(WorkerMsg::Info("ok".into()));
+        assert_eq!(app.current_message(), Some(("ok", false)));
+    }
+}
