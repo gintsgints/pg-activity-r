@@ -1,0 +1,72 @@
+# pg-activity-r
+
+A `top`-like activity monitor for PostgreSQL, written in Rust with
+[ratatui](https://ratatui.rs). A port of the core feature set of
+[dalibo/pg_activity](https://github.com/dalibo/pg_activity).
+
+```
+ pg-activity-r PostgreSQL 14.20  —  postgres@127.0.0.1:5432/postgres  —  up 02:42
+ Size: 25.3 MB (+0 B/s)   TPS: 5.9   Tuples: +0.0/s  ~0.0/s  -0.0/s
+ Conns: 4/100   active: 4   idle: 0   idle in xact: 0
+ Mem: 12.3 GB / 16.0 GB   Swap: 2.8 GB / 4.0 GB   Load: 2.87 2.43 2.16
+  1 Running queries   2 Waiting queries   3 Blocking queries    every 2.0s  sort: TIME
+PID     DATABASE    USER      CLIENT      CPU%  MEM%  TIME+     WAIT           STATE   QUERY
+ 19716  postgres    postgres  127.0.0.1    0.0   0.0  1:17.82   Timeout:PgSlee active  BEGIN; LOCK TABLE t ...
+ 19732  postgres    postgres  127.0.0.1    0.0   0.0  1:16.81   Lock:relation  active  UPDATE t SET id = 2;
+```
+
+## Features
+
+- **Three views**: running queries, waiting queries (with the PIDs blocking
+  them, via `pg_blocking_pids()`), and blocking queries.
+- **Server header**: version, uptime, total database size and growth rate,
+  TPS, tuple insert/update/delete rates, connection counts vs `max_connections`.
+- **Local process metrics**: when the server runs on the same machine, per-backend
+  CPU% and MEM% plus host memory / swap / load average (via `sysinfo`).
+- **Actions**: cancel a query (`pg_cancel_backend`) or terminate a backend
+  (`pg_terminate_backend`), both behind a y/n confirmation.
+- **Query detail** popup, pause, adjustable refresh interval, idle-backend
+  toggle, sorting by time / CPU / MEM / PID.
+- The database is polled from a dedicated worker thread, so a slow or
+  unreachable server never freezes the UI; lost connections are retried
+  automatically.
+
+## Build & run
+
+```sh
+cargo build --release
+
+# connection string / URI …
+./target/release/pg-activity-r "postgres://user:pass@host:5432/dbname"
+
+# … or psql-style options (PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD are honored)
+./target/release/pg-activity-r -h localhost -p 5432 -U postgres -d postgres -W
+```
+
+Options: `--refresh <secs>` (default 2), `--idle` (show idle backends on
+start), `-W` (prompt for password), `--help`.
+
+Requires PostgreSQL 9.6+ (10+ recommended); the user needs to see
+`pg_stat_activity` (superuser or `pg_monitor` role for other users' queries).
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` (or F1–F3) | running / waiting / blocking view |
+| `↑`/`↓`, `j`/`k`, PgUp/PgDn, `g`/`G` | navigate |
+| `Enter` | query detail popup |
+| `x` / `X` | cancel query / terminate backend (with confirmation) |
+| `t` / `c` / `m` / `p` | sort by time / CPU% / MEM% / PID |
+| `Space` | pause/resume |
+| `r` | refresh now |
+| `+` / `-` | change refresh interval |
+| `i` | toggle idle backends |
+| `h` / `?` | help |
+| `q` / Ctrl-C | quit |
+
+## Differences from pg_activity
+
+- No per-process disk read/write columns (not portable without root on macOS).
+- No TLS support yet (`NoTls`); connect locally or over a trusted network.
+- CPU%/MEM% columns show `-` when the server is remote.
