@@ -65,6 +65,22 @@ Requires PostgreSQL 9.6+ (10+ recommended); the user needs to see
 | `h` / `?` | help |
 | `q` / Ctrl-C | quit |
 
+## Simulating activity
+
+`scripts/` contains SQL to exercise every part of the monitor against a
+scratch database: OLTP churn for the TPS/tuple rates, a ~20s slow query,
+recurring lock contention for the waiting/blocking views, and an
+idle-in-transaction session. The driver spawns them all in parallel psql
+sessions:
+
+```sh
+PGHOST=localhost PGDATABASE=postgres scripts/simulate.sh 120   # seconds
+```
+
+It creates two tables (`sim_accounts`, `sim_orders`) via
+`simulate_setup.sql`; the individual `simulate_*.sql` files can also be run
+by hand in separate psql sessions.
+
 ## Differences from pg_activity
 
 - No per-process disk read/write columns (not portable without root on macOS).
