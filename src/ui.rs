@@ -65,7 +65,7 @@ fn header_lines(app: &App) -> Vec<Line<'static>> {
             Span::raw(fmt_rate(h.tps)),
             Span::styled("   Tuples: ", label),
             Span::raw(format!(
-                "+{}/s  ~{}/s  -{}/s",
+                "{} ins/s  {} upd/s  {} del/s",
                 fmt_rate(h.ins_per_s),
                 fmt_rate(h.upd_per_s),
                 fmt_rate(h.del_per_s)
