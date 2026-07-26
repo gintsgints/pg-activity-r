@@ -8,17 +8,19 @@ use ratatui::Frame;
 
 use crate::app::{App, Overlay};
 use crate::models::{Activity, SortKey, ViewMode};
+use crate::profile::{Column, HeaderSection, Profile};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    let header = header_lines(app);
     let [header_area, status_area, table_area, footer_area] = Layout::vertical([
-        Constraint::Length(4),
+        Constraint::Length(header.len() as u16),
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
     ])
     .areas(f.area());
 
-    draw_header(f, app, header_area);
+    f.render_widget(Paragraph::new(header), header_area);
     draw_status(f, app, status_area);
     draw_table(f, app, table_area);
     draw_footer(f, app, footer_area);
@@ -31,21 +33,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+fn header_lines(app: &App) -> Vec<Line<'static>> {
     let dim = Style::default().fg(Color::DarkGray);
     let label = Style::default().fg(Color::Cyan);
+    let p = &app.profile;
 
     let mut lines: Vec<Line> = Vec::with_capacity(4);
     if let Some(snap) = &app.snapshot {
         let h = &snap.header;
-        lines.push(Line::from(vec![
-            Span::styled(" pg-activity-r ", Style::default().bold().fg(Color::Green)),
-            Span::styled(format!("PostgreSQL {}", h.version), Style::default().bold()),
-            Span::styled("  —  ", dim),
-            Span::raw(app.server_label.clone()),
-            Span::styled("  —  up ", dim),
-            Span::raw(fmt_uptime(h.uptime_secs)),
-        ]));
+        if !p.header_hidden(HeaderSection::Instance) {
+            lines.push(Line::from(vec![
+                Span::styled(" pg-activity-r ", Style::default().bold().fg(Color::Green)),
+                Span::styled(format!("PostgreSQL {}", h.version), Style::default().bold()),
+                Span::styled("  —  ", dim),
+                Span::raw(app.server_label.clone()),
+                Span::styled("  —  up ", dim),
+                Span::raw(fmt_uptime(h.uptime_secs)),
+            ]));
+        }
         lines.push(Line::from(vec![
             Span::styled(" Size: ", label),
             Span::raw(match h.total_size {
@@ -83,19 +88,21 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 },
             ),
         ]));
-        match &h.sys {
-            Some(s) => lines.push(Line::from(vec![
-                Span::styled(" Mem: ", label),
-                Span::raw(format!("{} / {}", fmt_bytes(s.mem_used), fmt_bytes(s.mem_total))),
-                Span::styled("   Swap: ", label),
-                Span::raw(format!("{} / {}", fmt_bytes(s.swap_used), fmt_bytes(s.swap_total))),
-                Span::styled("   Load: ", label),
-                Span::raw(format!("{:.2} {:.2} {:.2}", s.load.0, s.load.1, s.load.2)),
-            ])),
-            None => lines.push(Line::from(Span::styled(
-                " system stats: n/a (server is not local)",
-                dim,
-            ))),
+        if !p.header_hidden(HeaderSection::System) {
+            match &h.sys {
+                Some(s) => lines.push(Line::from(vec![
+                    Span::styled(" Mem: ", label),
+                    Span::raw(format!("{} / {}", fmt_bytes(s.mem_used), fmt_bytes(s.mem_total))),
+                    Span::styled("   Swap: ", label),
+                    Span::raw(format!("{} / {}", fmt_bytes(s.swap_used), fmt_bytes(s.swap_total))),
+                    Span::styled("   Load: ", label),
+                    Span::raw(format!("{:.2} {:.2} {:.2}", s.load.0, s.load.1, s.load.2)),
+                ])),
+                None => lines.push(Line::from(Span::styled(
+                    " system stats: n/a (server is not local)",
+                    dim,
+                ))),
+            }
         }
     } else {
         lines.push(Line::from(vec![
@@ -105,7 +112,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(Span::styled(" waiting for first snapshot…", dim)));
     }
 
-    f.render_widget(Paragraph::new(lines), area);
+    lines
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
@@ -135,6 +142,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         format!("  idle: {}", if app.show_idle { "on" } else { "off" }),
         Style::default().fg(Color::DarkGray),
     ));
+    if let Some(name) = &app.profile.name {
+        spans.push(Span::styled(
+            format!("  profile: {name}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
     if app.paused {
         spans.push(Span::styled(
             "  PAUSED",
@@ -144,50 +157,84 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+/// Header title for a column.
+fn col_title(col: Column) -> &'static str {
+    match col {
+        Column::Pid => "PID",
+        Column::Database => "DATABASE",
+        Column::User => "USER",
+        Column::Client => "CLIENT",
+        Column::Cpu => "CPU%",
+        Column::Mem => "MEM%",
+        Column::Time => "TIME+",
+        Column::BlockedBy => "BLOCKED BY",
+        Column::Wait => "WAIT",
+        Column::State => "STATE",
+        Column::Query => "QUERY",
+    }
+}
+
+/// Default width for a column when the profile does not override it.
+fn col_constraint(col: Column) -> Constraint {
+    match col {
+        Column::Pid => Constraint::Length(7),
+        Column::Database => Constraint::Length(11),
+        Column::User => Constraint::Length(9),
+        Column::Client => Constraint::Length(11),
+        Column::Cpu => Constraint::Length(5),
+        Column::Mem => Constraint::Length(5),
+        Column::Time => Constraint::Length(9),
+        Column::BlockedBy => Constraint::Length(11),
+        Column::Wait => Constraint::Length(14),
+        Column::State => Constraint::Length(11),
+        Column::Query => Constraint::Min(20),
+    }
+}
+
+/// Which column the current sort key highlights.
+fn sort_column(sort: SortKey) -> Column {
+    match sort {
+        SortKey::Pid => Column::Pid,
+        SortKey::Cpu => Column::Cpu,
+        SortKey::Mem => Column::Mem,
+        SortKey::Duration => Column::Time,
+    }
+}
+
+/// Visible columns in display order: profile-hidden ones drop out, and BlockedBy
+/// only appears in the waiting view.
+fn visible_columns(profile: &Profile, waiting: bool) -> Vec<Column> {
+    Column::ALL
+        .into_iter()
+        .filter(|&c| c != Column::BlockedBy || waiting)
+        .filter(|&c| !profile.is_hidden(c))
+        .collect()
+}
+
 fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     // Rows always come from the latest snapshot, which may still belong to the
     // previous view right after switching — pick columns to match the data.
     let waiting = app.snapshot.as_ref().map(|s| s.view) == Some(ViewMode::Waiting);
 
-    let mut headers = vec!["PID", "DATABASE", "USER", "CLIENT", "CPU%", "MEM%", "TIME+"];
-    let mut widths = vec![
-        Constraint::Length(7),
-        Constraint::Length(11),
-        Constraint::Length(9),
-        Constraint::Length(11),
-        Constraint::Length(5),
-        Constraint::Length(5),
-        Constraint::Length(9),
-    ];
-    if waiting {
-        headers.push("BLOCKED BY");
-        widths.push(Constraint::Length(11));
-    }
-    headers.extend(["WAIT", "STATE", "QUERY"]);
-    widths.extend([
-        Constraint::Length(14),
-        Constraint::Length(11),
-        Constraint::Min(20),
-    ]);
+    let cols = visible_columns(&app.profile, waiting);
+    let widths: Vec<Constraint> = cols
+        .iter()
+        .map(|&c| app.profile.width(c).map_or_else(|| col_constraint(c), Constraint::Length))
+        .collect();
 
-    let sort_col = match app.sort {
-        SortKey::Pid => "PID",
-        SortKey::Cpu => "CPU%",
-        SortKey::Mem => "MEM%",
-        SortKey::Duration => "TIME+",
-    };
-    let header_row = Row::new(headers.iter().map(|h| {
+    let sort_col = sort_column(app.sort);
+    let header_row = Row::new(cols.iter().map(|&c| {
         let mut style = Style::default().fg(Color::Black).bg(Color::Cyan);
-        if *h == sort_col {
+        if c == sort_col {
             style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
         }
-        Cell::from(*h).style(style)
+        Cell::from(col_title(c)).style(style)
     }));
 
     let rows: Vec<Row> = app
         .rows
         .iter()
-        .map(|a| activity_row(a, waiting))
+        .map(|a| activity_row(a, &cols))
         .collect();
 
     let table = Table::new(rows, widths)
@@ -215,34 +262,39 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn activity_row(a: &Activity, waiting: bool) -> Row<'static> {
+fn activity_row(a: &Activity, cols: &[Column]) -> Row<'static> {
     let style = row_style(a);
     let pct = |v: Option<f32>| match v {
         Some(x) => format!("{x:>4.1}"),
         None => "   -".into(),
     };
 
-    let mut cells: Vec<Cell> = vec![
-        Cell::from(format!("{:>6}", a.pid)),
-        Cell::from(a.database.clone()),
-        Cell::from(a.user.clone()),
-        Cell::from(a.client.clone()),
-        Cell::from(pct(a.cpu_pct)),
-        Cell::from(pct(a.mem_pct)),
-        Cell::from(fmt_query_time(a.duration)).style(duration_style(a.duration)),
-    ];
-    if waiting {
-        let blockers = a
-            .blocked_by
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        cells.push(Cell::from(blockers).style(Style::default().fg(Color::Red)));
-    }
-    cells.push(Cell::from(a.wait.clone().unwrap_or_else(|| "-".into())));
-    cells.push(Cell::from(a.state.clone()));
-    cells.push(Cell::from(collapse_ws(&a.query)));
+    let cells: Vec<Cell> = cols
+        .iter()
+        .map(|&c| match c {
+            Column::Pid => Cell::from(format!("{:>6}", a.pid)),
+            Column::Database => Cell::from(a.database.clone()),
+            Column::User => Cell::from(a.user.clone()),
+            Column::Client => Cell::from(a.client.clone()),
+            Column::Cpu => Cell::from(pct(a.cpu_pct)),
+            Column::Mem => Cell::from(pct(a.mem_pct)),
+            Column::Time => {
+                Cell::from(fmt_query_time(a.duration)).style(duration_style(a.duration))
+            }
+            Column::BlockedBy => {
+                let blockers = a
+                    .blocked_by
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Cell::from(blockers).style(Style::default().fg(Color::Red))
+            }
+            Column::Wait => Cell::from(a.wait.clone().unwrap_or_else(|| "-".into())),
+            Column::State => Cell::from(a.state.clone()),
+            Column::Query => Cell::from(collapse_ws(&a.query)),
+        })
+        .collect();
 
     Row::new(cells).style(style)
 }
@@ -592,6 +644,47 @@ mod tests {
         let text = render(&mut app);
         assert!(text.contains("BLOCKED BY"));
         assert!(text.contains("1,3"));
+    }
+
+    #[test]
+    fn narrow_profile_hides_columns() {
+        use crate::profile::Profile;
+        let mut app = App::new(Duration::from_secs(2), false, "alice@db:5432/app".into());
+        app.profile = Profile::load("narrow").unwrap();
+        app.on_msg(test_snapshot(
+            ViewMode::Running,
+            vec![Activity {
+                pid: 4242,
+                database: "app".into(),
+                user: "alice".into(),
+                state: "active".into(),
+                query: "SELECT 1".into(),
+                ..Default::default()
+            }],
+        ));
+        let text = render(&mut app);
+        // hidden headers gone, kept ones remain
+        assert!(!text.contains("DATABASE"));
+        assert!(!text.contains("CPU%"));
+        assert!(text.contains("PID"));
+        assert!(text.contains("QUERY"));
+        // profile name shown in the status bar
+        assert!(text.contains("profile: narrow"));
+    }
+
+    #[test]
+    fn minimal_profile_hides_instance_and_system_header() {
+        use crate::profile::Profile;
+        let mut app = App::new(Duration::from_secs(2), false, "alice@db:5432/app".into());
+        app.profile = Profile::load("minimal").unwrap();
+        app.on_msg(test_snapshot(ViewMode::Running, vec![]));
+        let text = render(&mut app);
+        // instance line (server label / version) and system line hidden
+        assert!(!text.contains("PostgreSQL 16.1"));
+        assert!(!text.contains("Mem:"));
+        // summary lines still present
+        assert!(text.contains("TPS:"));
+        assert!(text.contains("Conns:"));
     }
 
     #[test]

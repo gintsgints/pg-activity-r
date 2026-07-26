@@ -10,12 +10,17 @@ use ratatui::DefaultTerminal;
 
 use pg_activity_r::app::App;
 use pg_activity_r::db::{self, WorkerCmd, WorkerMsg};
+use pg_activity_r::profile::Profile;
 use pg_activity_r::{cli, ui};
 
 fn main() -> Result<()> {
     let cli = cli::Cli::parse();
     let (config, label) = cli::build_config(&cli)?;
     let interval = Duration::from_secs_f64(cli.refresh.clamp(0.5, 300.0));
+    let profile = match &cli.profile {
+        Some(name) => Profile::load(name)?,
+        None => Profile::default(),
+    };
 
     eprintln!("Connecting to {label} ...");
     let client = config
@@ -32,6 +37,7 @@ fn main() -> Result<()> {
 
     let mut terminal = ratatui::init();
     let mut app = App::new(interval, show_idle, label);
+    app.profile = profile;
     let result = run(&mut terminal, &mut app, &cmd_tx, &msg_rx);
     ratatui::restore();
 

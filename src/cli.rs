@@ -46,6 +46,11 @@ pub struct Cli {
     #[arg(long)]
     pub idle: bool,
 
+    /// Display profile: a PROFILE.conf in ${XDG_CONFIG_HOME:-~/.config}/pg_activity/
+    /// or /etc/pg_activity/, or a built-in profile (narrow, wide, minimal)
+    #[arg(short = 'P', long, value_name = "PROFILE")]
+    pub profile: Option<String>,
+
     /// Print help
     #[arg(long, action = clap::ArgAction::Help)]
     help: Option<bool>,

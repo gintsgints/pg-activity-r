@@ -8,6 +8,7 @@ use ratatui::widgets::TableState;
 
 use crate::db::{WorkerCmd, WorkerMsg};
 use crate::models::{Activity, Snapshot, SortKey, ViewMode};
+use crate::profile::Profile;
 
 pub enum Overlay {
     None,
@@ -30,6 +31,8 @@ pub struct App {
     pub message: Option<(String, Instant, bool)>,
     pub should_quit: bool,
     pub server_label: String,
+    /// Which columns and header sections are shown.
+    pub profile: Profile,
 }
 
 const MESSAGE_TTL: Duration = Duration::from_secs(6);
@@ -51,6 +54,7 @@ impl App {
             message: None,
             should_quit: false,
             server_label,
+            profile: Profile::default(),
         }
     }
 

@@ -44,7 +44,33 @@ cargo build --release
 ```
 
 Options: `--refresh <secs>` (default 2), `--idle` (show idle backends on
-start), `-W` (prompt for password), `--help`.
+start), `-P/--profile <name>` (display profile, see below), `-W` (prompt for
+password), `--help`.
+
+### Display profiles
+
+`-P/--profile <name>` picks which table columns and header sections are shown.
+`<name>` resolves to a `<name>.conf` file in
+`${XDG_CONFIG_HOME:-~/.config}/pg_activity/`, then `/etc/pg_activity/`, then a
+built-in profile:
+
+- `wide` — every column (the default).
+- `narrow` — hides `database`, `user`, `client`, `cpu`, `mem`.
+- `minimal` — `narrow` plus the instance and system header lines hidden.
+
+A `.conf` file is INI-ish: a `[section]` per column (`pid`, `database`, `user`,
+`client`, `cpu`, `mem`, `time`, `blocked_by`, `wait`, `state`, `query`) or
+header block (`header.instance`, `header.system`, `header.workers`), with
+`hidden = true|false` and, for columns, `width = <int>`:
+
+```ini
+[database]
+hidden = true
+[query]
+width = 60
+[header.system]
+hidden = true
+```
 
 Requires PostgreSQL 9.6+ (10+ recommended); the user needs to see
 `pg_stat_activity` (superuser or `pg_monitor` role for other users' queries).
