@@ -25,8 +25,10 @@ PID     DATABASE    USER      CLIENT      CPU%  MEM%  TIME+     WAIT           S
   CPU% and MEM% plus host memory / swap / load average (via `sysinfo`).
 - **Actions**: cancel a query (`pg_cancel_backend`) or terminate a backend
   (`pg_terminate_backend`), both behind a y/n confirmation.
-- **Query detail** popup, pause, adjustable refresh interval, idle-backend
-  toggle, sorting by time / CPU / MEM / PID.
+- **Query detail** popup, with copy-to-clipboard of the statement (optionally
+  with its session context) that works over SSH too.
+- Pause, adjustable refresh interval, idle-backend toggle, sorting by
+  time / CPU / MEM / PID.
 - The database is polled from a dedicated worker thread, so a slow or
   unreachable server never freezes the UI; lost connections are retried
   automatically.
@@ -82,6 +84,7 @@ Requires PostgreSQL 9.6+ (10+ recommended); the user needs to see
 | `1` / `2` / `3` (or F1–F3) | running / waiting / blocking view |
 | `↑`/`↓`, `j`/`k`, PgUp/PgDn, `g`/`G` | navigate |
 | `Enter` | query detail popup |
+| `y` / `Y` | in the detail popup: copy the query / the query with its session context |
 | `x` / `X` | cancel query / terminate backend (with confirmation) |
 | `t` / `c` / `m` / `p` | sort by time / CPU% / MEM% / PID |
 | `Space` | pause/resume |
@@ -90,6 +93,32 @@ Requires PostgreSQL 9.6+ (10+ recommended); the user needs to see
 | `i` | toggle idle backends |
 | `h` / `?` | help |
 | `q` / Ctrl-C | quit |
+
+### Copying a query
+
+In the detail popup (`Enter`), `y` copies the statement as shown and `Y` copies
+it with the session it came from prepended as SQL comments:
+
+```sql
+-- pid: 19732  database: postgres  user: postgres
+-- application: psql  client: 127.0.0.1
+-- state: active  wait: Lock:relation  duration: 1:16.81  backend: client backend
+-- blocked by: 19716
+UPDATE t SET id = 2;
+```
+
+Copying uses the OSC 52 escape sequence, so it also works when pg-activity-r
+runs on a remote database host over SSH. It needs a terminal that supports
+OSC 52 (iTerm2, kitty, WezTerm, Alacritty, Ghostty, Windows Terminal, foot --
+macOS Terminal.app does not), and inside tmux `set-clipboard` must not be
+`off`. For a local terminal without OSC 52 support, build with
+`--features os-clipboard` to write the OS clipboard as well.
+
+Statements sent over the extended protocol appear in `pg_stat_activity.query`
+with `$1` placeholders. PostgreSQL exposes the bound values in no catalog --
+only in the server log, via `log_min_duration_statement` together with
+`log_parameter_max_length` -- so the copy carries the placeholders, not the
+parameter values.
 
 ## Simulating activity
 

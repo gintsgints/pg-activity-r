@@ -6,9 +6,14 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
+use crate::clip;
 use crate::db::{WorkerCmd, WorkerMsg};
 use crate::models::{Activity, Snapshot, SortKey, ViewMode};
 use crate::profile::Profile;
+use crate::ui::fmt_query_time;
+
+/// Sink for copied text; `clip::copy` in the real app, a recorder in tests.
+pub type ClipboardSink = Box<dyn FnMut(&str) -> anyhow::Result<()>>;
 
 pub enum Overlay {
     None,
@@ -33,6 +38,8 @@ pub struct App {
     pub server_label: String,
     /// Which columns and header sections are shown.
     pub profile: Profile,
+    /// Where copied text goes; swapped out in tests so they leave the clipboard alone.
+    pub clipboard: ClipboardSink,
 }
 
 const MESSAGE_TTL: Duration = Duration::from_secs(6);
@@ -55,6 +62,7 @@ impl App {
             should_quit: false,
             server_label,
             profile: Profile::default(),
+            clipboard: Box::new(clip::copy),
         }
     }
 
@@ -144,6 +152,19 @@ impl App {
                 return;
             }
             Overlay::Help | Overlay::Detail(_) => {
+                // 'y' copies the statement as-is, 'Y' prefixes the session context,
+                // since a bare query loses which backend and database it came from.
+                let payload = match (&self.overlay, key.code) {
+                    (Overlay::Detail(a), KeyCode::Char('y')) => Some(("query", a.query.clone())),
+                    (Overlay::Detail(a), KeyCode::Char('Y')) => {
+                        Some(("query with context", query_with_context(a)))
+                    }
+                    _ => None,
+                };
+                if let Some((what, text)) = payload {
+                    self.copy(what, &text);
+                    return;
+                }
                 if matches!(
                     key.code,
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('h')
@@ -216,6 +237,14 @@ impl App {
         }
     }
 
+    fn copy(&mut self, what: &str, text: &str) {
+        let (msg, is_err) = match (self.clipboard)(text) {
+            Ok(()) => (format!("copied {what} ({} bytes)", text.len()), false),
+            Err(e) => (format!("copy failed: {e}"), true),
+        };
+        self.message = Some((msg, Instant::now(), is_err));
+    }
+
     fn set_view(&mut self, view: ViewMode, tx: &Sender<WorkerCmd>) {
         if self.view != view {
             self.view = view;
@@ -255,10 +284,49 @@ impl App {
     }
 }
 
+/// Render a query for pasting elsewhere, with the session it came from as SQL comments.
+///
+/// Statements sent over the extended protocol show up in `pg_stat_activity.query` with
+/// `$1` placeholders, and PostgreSQL exposes their bound values in no catalog -- only in
+/// the server log, via `log_min_duration_statement` and `log_parameter_max_length`. So
+/// "with parameters" here means the session context, not the bind values.
+pub fn query_with_context(a: &Activity) -> String {
+    fn or_dash(s: &str) -> &str {
+        if s.is_empty() {
+            "-"
+        } else {
+            s
+        }
+    }
+
+    let mut out = format!(
+        "-- pid: {}  database: {}  user: {}\n\
+         -- application: {}  client: {}\n\
+         -- state: {}  wait: {}  duration: {}  backend: {}\n",
+        a.pid,
+        or_dash(&a.database),
+        or_dash(&a.user),
+        or_dash(&a.appname),
+        or_dash(&a.client),
+        or_dash(&a.state),
+        a.wait.as_deref().unwrap_or("-"),
+        fmt_query_time(a.duration),
+        or_dash(&a.backend_type),
+    );
+    if !a.blocked_by.is_empty() {
+        let pids: Vec<String> = a.blocked_by.iter().map(|p| p.to_string()).collect();
+        out.push_str(&format!("-- blocked by: {}\n", pids.join(", ")));
+    }
+    out.push_str(&a.query);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::HeaderStats;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::mpsc::{self, Receiver};
 
     fn act(pid: i32, duration: Option<f64>) -> Activity {
@@ -280,8 +348,28 @@ mod tests {
 
     fn mk_app() -> (App, mpsc::Sender<WorkerCmd>, Receiver<WorkerCmd>) {
         let (tx, rx) = mpsc::channel();
-        let app = App::new(Duration::from_secs(2), false, "test".into());
+        let mut app = App::new(Duration::from_secs(2), false, "test".into());
+        // never touch the developer's clipboard from a test
+        app.clipboard = Box::new(|_| Ok(()));
         (app, tx, rx)
+    }
+
+    /// App whose clipboard records what was copied instead of writing anywhere.
+    #[allow(clippy::type_complexity)]
+    fn mk_recording_app() -> (
+        App,
+        mpsc::Sender<WorkerCmd>,
+        Receiver<WorkerCmd>,
+        Rc<RefCell<Vec<String>>>,
+    ) {
+        let (mut app, tx, rx) = mk_app();
+        let copied = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&copied);
+        app.clipboard = Box::new(move |text| {
+            sink.borrow_mut().push(text.to_string());
+            Ok(())
+        });
+        (app, tx, rx, copied)
     }
 
     fn key(c: char) -> KeyEvent {
@@ -436,6 +524,82 @@ mod tests {
             &tx,
         );
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn detail_overlay_copies_query_and_stays_open() {
+        let (mut app, tx, _rx, copied) = mk_recording_app();
+        app.on_msg(snapshot(vec![act(42, Some(1.0))]));
+        app.on_key(KeyCode::Enter.into(), &tx);
+
+        app.on_key(key('y'), &tx);
+        assert_eq!(copied.borrow().as_slice(), ["query 42"]);
+        // the overlay must survive a copy, so you can copy both forms in one go
+        assert!(matches!(app.overlay, Overlay::Detail(_)));
+        assert_eq!(app.current_message(), Some(("copied query (8 bytes)", false)));
+    }
+
+    #[test]
+    fn detail_overlay_copies_query_with_context() {
+        let (mut app, tx, _rx, copied) = mk_recording_app();
+        let activity = Activity {
+            pid: 7,
+            database: "app".into(),
+            user: "alice".into(),
+            client: "10.0.0.2".into(),
+            state: "active".into(),
+            wait: Some("Lock:transactionid".into()),
+            duration: Some(3.5),
+            backend_type: "client backend".into(),
+            blocked_by: vec![1, 2],
+            query: "UPDATE t SET v = $1".into(),
+            ..Default::default()
+        };
+        app.on_msg(snapshot(vec![activity]));
+        app.on_key(KeyCode::Enter.into(), &tx);
+        app.on_key(key('Y'), &tx);
+
+        let text = copied.borrow()[0].clone();
+        assert_eq!(
+            text,
+            "-- pid: 7  database: app  user: alice\n\
+             -- application: -  client: 10.0.0.2\n\
+             -- state: active  wait: Lock:transactionid  duration: 0:03.50  backend: client backend\n\
+             -- blocked by: 1, 2\n\
+             UPDATE t SET v = $1"
+        );
+    }
+
+    #[test]
+    fn context_header_omits_blocked_by_when_unblocked() {
+        let text = query_with_context(&act(9, Some(1.0)));
+        assert!(!text.contains("blocked by"));
+        assert!(text.ends_with("query 9"));
+    }
+
+    #[test]
+    fn copy_failure_is_reported_as_error() {
+        let (mut app, tx, _rx) = mk_app();
+        app.clipboard = Box::new(|_| anyhow::bail!("no terminal"));
+        app.on_msg(snapshot(vec![act(1, Some(1.0))]));
+        app.on_key(KeyCode::Enter.into(), &tx);
+        app.on_key(key('y'), &tx);
+        assert_eq!(
+            app.current_message(),
+            Some(("copy failed: no terminal", true))
+        );
+    }
+
+    #[test]
+    fn copy_keys_do_nothing_outside_the_detail_overlay() {
+        let (mut app, tx, _rx, copied) = mk_recording_app();
+        app.on_msg(snapshot(vec![act(1, Some(1.0))]));
+        app.on_key(key('y'), &tx);
+        app.on_key(key('h'), &tx);
+        app.on_key(key('Y'), &tx);
+        assert!(copied.borrow().is_empty());
+        // 'y' in the help overlay is not a close key either
+        assert!(matches!(app.overlay, Overlay::Help));
     }
 
     #[test]

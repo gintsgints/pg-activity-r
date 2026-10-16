@@ -5,8 +5,14 @@ edition = "2021"
 description = "A top-like activity monitor for PostgreSQL, in Rust (port of dalibo/pg_activity)"
 license = "MIT"
 
+[features]
+# Also write the OS clipboard, for local terminals that lack OSC 52 support.
+os-clipboard = ["arboard"]
+
 [dependencies]
 anyhow = "1"
+# text only: the default `image-data` feature drags in the whole `image` crate
+arboard = { version = "3", optional = true, default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 postgres = "0.19"
 ratatui = "0.29"

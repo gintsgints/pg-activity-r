@@ -335,13 +335,14 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_help(f: &mut Frame) {
-    let area = centered_rect(f.area(), 58, 24);
+    let area = centered_rect(f.area(), 58, 26);
     let text = vec![
         Line::from(Span::styled("Navigation", Style::default().bold().fg(Color::Cyan))),
         Line::from("  ↑/↓, k/j        select row"),
         Line::from("  PgUp/PgDn       page up / down"),
         Line::from("  g / G           top / bottom"),
         Line::from("  Enter           query details"),
+        Line::from("  y / Y           in details: copy query / with context"),
         Line::from(""),
         Line::from(Span::styled("Views", Style::default().bold().fg(Color::Cyan))),
         Line::from("  1 / F1          running queries"),
@@ -416,7 +417,7 @@ fn draw_detail(f: &mut Frame, a: &Activity) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(format!(" PID {} (Esc to close) ", a.pid))
+        .title(format!(" PID {} (y copy, Y copy+context, Esc to close) ", a.pid))
         .border_style(Style::default().fg(Color::Cyan));
     f.render_widget(Clear, area);
     f.render_widget(
@@ -501,7 +502,7 @@ fn fmt_uptime(secs: Option<f64>) -> String {
 }
 
 /// Format a query duration like top's TIME+ column: M:SS.cc, or H:MM:SS above an hour.
-fn fmt_query_time(d: Option<f64>) -> String {
+pub fn fmt_query_time(d: Option<f64>) -> String {
     let Some(d) = d else { return "-".into() };
     let d = d.max(0.0);
     if d < 3600.0 {
@@ -714,6 +715,33 @@ mod tests {
         app.on_msg(WorkerMsg::Error("connection lost".into()));
         let text = render(&mut app);
         assert!(text.contains("connection lost"));
+    }
+
+    #[test]
+    fn detail_overlay_shows_copy_keys() {
+        let mut app = App::new(Duration::from_secs(2), false, "t".into());
+        app.on_msg(test_snapshot(
+            ViewMode::Running,
+            vec![Activity {
+                pid: 4242,
+                state: "active".into(),
+                query: "SELECT 1".into(),
+                ..Default::default()
+            }],
+        ));
+        app.overlay = Overlay::Detail(Box::new(app.rows[0].clone()));
+        let text = render(&mut app);
+        assert!(text.contains("y copy, Y copy+context"));
+    }
+
+    #[test]
+    fn help_overlay_lists_copy_keys() {
+        let mut app = App::new(Duration::from_secs(2), false, "t".into());
+        app.overlay = Overlay::Help;
+        let text = render(&mut app);
+        assert!(text.contains("copy query / with context"));
+        // the last help line still fits inside the box
+        assert!(text.contains("q / Ctrl-C"));
     }
 
     #[test]
